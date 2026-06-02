@@ -11,8 +11,10 @@ Run locally:
 from __future__ import annotations
 
 import json
+import numbers
 import os
 import re
+import time
 import traceback
 from io import BytesIO
 from typing import Any
@@ -314,6 +316,11 @@ def generate_suggested_questions(analysis: dict[str, Any]) -> list[str]:
 GEMINI_GENERATE_CONTENT_ACTION = "generateContent"
 GEMINI_REQUEST_TIMEOUT_MS = 60_000
 GEMINI_MAX_OUTPUT_TOKENS = 1_200
+GEMINI_MAX_RETRIES = 3
+GEMINI_RETRY_BASE_DELAY_SECONDS = 1.0
+LOCAL_FALLBACK_WARNING = (
+    "AI service temporarily unavailable. Answer generated from local dataset analysis."
+)
 
 # Prefer fast text-capable Gemini families, but never call a model unless the
 # current API key returned it from client.models.list().
@@ -393,6 +400,42 @@ def _gemini_generation_config() -> types.GenerateContentConfig:
         max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
         http_options=types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
     )
+
+
+class GeminiTransientError(RuntimeError):
+    """Raised when Gemini is temporarily unavailable after retry attempts."""
+
+
+def _exception_field_text(exc: Exception) -> str:
+    """Collect common SDK/HTTP exception fields for retry classification."""
+    values = [str(exc), exc.__class__.__name__]
+    for attr in ("code", "status", "status_code", "reason", "message"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            values.append(str(value))
+    return " ".join(values)
+
+
+def is_retryable_gemini_error(exc: Exception) -> bool:
+    """Return True for transient Gemini, timeout, and network failures."""
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+
+    text = _exception_field_text(exc).lower()
+    retry_markers = (
+        "503",
+        "429",
+        "unavailable",
+        "resource_exhausted",
+        "resource exhausted",
+        "timeout",
+        "timed out",
+        "deadline",
+        "network",
+        "connection",
+        "temporarily unavailable",
+    )
+    return any(marker in text for marker in retry_markers)
 
 
 def _model_supports_generate_content(model: Any) -> bool:
@@ -502,6 +545,30 @@ def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
     ) from last_error
 
 
+def validate_and_configure_gemini_with_retries(api_key: str) -> tuple[genai.Client, str, str]:
+    """Validate Gemini model access with retries for transient service failures."""
+    last_error: Exception | None = None
+    for attempt in range(GEMINI_MAX_RETRIES + 1):
+        try:
+            if attempt:
+                _add_ai_trace(f"Validation retry attempt {attempt}/{GEMINI_MAX_RETRIES}")
+            client, model_name = validate_and_configure_gemini(api_key)
+            return client, model_name, "Retry" if attempt else "Gemini"
+        except Exception as exc:
+            last_error = exc
+            if not is_retryable_gemini_error(exc):
+                raise
+            if attempt >= GEMINI_MAX_RETRIES:
+                break
+            delay = GEMINI_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+            _add_ai_trace(f"Transient Gemini validation error: {exc}. Waiting {delay:.1f}s")
+            time.sleep(delay)
+
+    raise GeminiTransientError(
+        f"Gemini validation unavailable after {GEMINI_MAX_RETRIES + 1} attempts: {last_error}"
+    ) from last_error
+
+
 SYSTEM_PROMPT = """You are an expert data analyst assistant helping business users
 understand their datasets. You receive dataset metadata, statistics, and a small sample.
 
@@ -586,6 +653,240 @@ USER QUESTION:
             "or the SDK returned a non-text output). Try rephrasing your question."
         )
     return extracted
+
+
+def ask_gemini_with_retries(
+    client: genai.Client,
+    model_name: str,
+    user_question: str,
+    data_context: str,
+) -> tuple[str, str]:
+    """
+    Ask Gemini with retries for transient service failures.
+
+    Returns (answer, path), where path is "Gemini" for first-try success or
+    "Retry" when a later attempt succeeds.
+    """
+    last_error: Exception | None = None
+    for attempt in range(GEMINI_MAX_RETRIES + 1):
+        try:
+            if attempt:
+                _add_ai_trace(f"Retry attempt {attempt}/{GEMINI_MAX_RETRIES}")
+            answer = ask_gemini(client, model_name, user_question, data_context)
+            return answer, "Retry" if attempt else "Gemini"
+        except Exception as exc:
+            last_error = exc
+            if not is_retryable_gemini_error(exc):
+                raise
+            if attempt >= GEMINI_MAX_RETRIES:
+                break
+            delay = GEMINI_RETRY_BASE_DELAY_SECONDS * (2 ** attempt)
+            _add_ai_trace(f"Transient Gemini error: {exc}. Waiting {delay:.1f}s")
+            time.sleep(delay)
+
+    raise GeminiTransientError(
+        f"Gemini unavailable after {GEMINI_MAX_RETRIES + 1} attempts: {last_error}"
+    ) from last_error
+
+
+def _format_value(value: Any) -> str:
+    """Format scalar values for local analysis answers."""
+    if pd.isna(value):
+        return "N/A"
+    if isinstance(value, numbers.Number):
+        return f"{value:,.2f}" if abs(float(value)) % 1 else f"{value:,.0f}"
+    return str(value)
+
+
+def _find_column(
+    df: pd.DataFrame,
+    keywords: list[str],
+    *,
+    numeric: bool | None = None,
+    datetime: bool = False,
+) -> str | None:
+    """Find the best matching dataframe column by name and optional dtype."""
+    if datetime:
+        parsed_matches: list[str] = []
+        date_candidates = df.select_dtypes(include=["datetime64[ns]", "datetime64"]).columns.tolist()
+        date_candidates.extend(
+            [
+                col
+                for col in df.columns
+                if any(keyword in str(col).lower() for keyword in keywords)
+                and col not in date_candidates
+            ]
+        )
+        for col in date_candidates:
+            parsed = pd.to_datetime(df[col], errors="coerce")
+            if parsed.notna().sum() >= max(1, len(df) // 2):
+                parsed_matches.append(str(col))
+        for col in parsed_matches:
+            if any(keyword in col.lower() for keyword in keywords):
+                return col
+        return parsed_matches[0] if parsed_matches else None
+
+    candidates = list(df.columns)
+    if numeric is True:
+        candidates = df.select_dtypes(include="number").columns.tolist()
+    elif numeric is False:
+        candidates = df.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
+
+    for col in candidates:
+        lower = str(col).lower()
+        if any(keyword in lower for keyword in keywords):
+            return str(col)
+    return str(candidates[0]) if candidates else None
+
+
+def _numeric_summary_lines(df: pd.DataFrame, numeric_columns: list[str]) -> list[str]:
+    """Create concise local summaries for numeric columns."""
+    lines: list[str] = []
+    for col in numeric_columns[:5]:
+        series = pd.to_numeric(df[col], errors="coerce").dropna()
+        if series.empty:
+            continue
+        lines.append(
+            f"- **{col}**: total {_format_value(series.sum())}, "
+            f"average {_format_value(series.mean())}, min {_format_value(series.min())}, "
+            f"max {_format_value(series.max())}"
+        )
+    return lines
+
+
+def _top_group_lines(
+    df: pd.DataFrame,
+    group_col: str,
+    metric_col: str | None,
+    *,
+    title: str,
+    top_n: int = 5,
+) -> list[str]:
+    """Return top grouped results using sum for numeric metrics or counts otherwise."""
+    if group_col not in df.columns:
+        return []
+
+    if metric_col and metric_col in df.columns:
+        grouped = (
+            df.groupby(group_col, dropna=False)[metric_col]
+            .sum()
+            .sort_values(ascending=False)
+            .head(top_n)
+        )
+        metric_label = metric_col
+    else:
+        grouped = df[group_col].value_counts(dropna=False).head(top_n)
+        metric_label = "records"
+
+    lines = [f"**{title}**"]
+    for index, value in grouped.items():
+        lines.append(f"- {index}: {_format_value(value)} {metric_label}")
+    return lines
+
+
+def answer_with_local_pandas(
+    df: pd.DataFrame,
+    analysis: dict[str, Any],
+    user_question: str,
+) -> str:
+    """Answer common dataset questions directly with pandas."""
+    question = user_question.lower()
+    numeric_columns = analysis.get("numeric_columns", [])
+    categorical_columns = analysis.get("categorical_columns", [])
+
+    sales_col = _find_column(
+        df,
+        ["sales", "revenue", "amount", "total", "price", "value", "profit"],
+        numeric=True,
+    )
+    region_col = _find_column(df, ["region", "state", "country", "city", "territory"], numeric=False)
+    product_col = _find_column(df, ["product", "item", "sku", "category", "name"], numeric=False)
+    order_col = _find_column(df, ["order", "invoice", "transaction", "id"], numeric=False)
+    date_col = _find_column(df, ["date", "month", "year", "time"], datetime=True)
+
+    lines: list[str] = [
+        "### Local dataset analysis",
+        f"- Rows: **{analysis['rows']:,}**",
+        f"- Columns: **{analysis['columns']}**",
+        f"- Detected domain: **{analysis['domain']}**",
+    ]
+
+    if any(term in question for term in ["missing", "null", "quality"]):
+        lines.append("**Missing values**")
+        if analysis["missing_by_column"]:
+            for col, count in sorted(analysis["missing_by_column"].items(), key=lambda item: item[1], reverse=True):
+                lines.append(f"- {col}: {count:,}")
+        else:
+            lines.append("- No missing values detected.")
+        return "\n".join(lines)
+
+    if any(term in question for term in ["column", "stat", "summary", "summarize", "revenue", "sales", "average"]):
+        lines.append("**Numeric summary**")
+        summary_lines = _numeric_summary_lines(df, numeric_columns)
+        lines.extend(summary_lines or ["- No numeric columns are available for summary statistics."])
+
+    if sales_col and any(term in question for term in ["revenue", "sales", "average", "order value", "aov"]):
+        sales = pd.to_numeric(df[sales_col], errors="coerce").dropna()
+        if not sales.empty:
+            lines.append(f"**Revenue / sales summary using `{sales_col}`**")
+            lines.append(f"- Total: **{_format_value(sales.sum())}**")
+            lines.append(f"- Average value: **{_format_value(sales.mean())}**")
+            lines.append(f"- Median value: **{_format_value(sales.median())}**")
+            if order_col and order_col in df.columns:
+                order_count = df[order_col].nunique(dropna=True)
+                if order_count:
+                    lines.append(f"- Average order value: **{_format_value(sales.sum() / order_count)}**")
+
+    if region_col and any(term in question for term in ["region", "highest", "top", "sales", "revenue"]):
+        lines.extend(
+            _top_group_lines(
+                df,
+                region_col,
+                sales_col,
+                title=f"Top regions by {sales_col or 'record count'}",
+            )
+        )
+
+    if product_col and any(term in question for term in ["product", "selling", "top", "sales", "revenue"]):
+        lines.extend(
+            _top_group_lines(
+                df,
+                product_col,
+                sales_col,
+                title=f"Top products/categories by {sales_col or 'record count'}",
+            )
+        )
+
+    if date_col and sales_col and any(term in question for term in ["trend", "monthly", "time", "over time", "basic"]):
+        trend_df = df[[date_col, sales_col]].copy()
+        trend_df[date_col] = pd.to_datetime(trend_df[date_col], errors="coerce")
+        trend_df[sales_col] = pd.to_numeric(trend_df[sales_col], errors="coerce")
+        trend_df = trend_df.dropna()
+        if not trend_df.empty:
+            trend = (
+                trend_df.groupby(trend_df[date_col].dt.to_period("M"))[sales_col]
+                .sum()
+                .sort_index()
+                .tail(6)
+            )
+            lines.append(f"**Recent monthly trend using `{date_col}` and `{sales_col}`**")
+            for period, value in trend.items():
+                lines.append(f"- {period}: {_format_value(value)}")
+
+    if len(lines) <= 4:
+        if categorical_columns:
+            lines.extend(
+                _top_group_lines(
+                    df,
+                    categorical_columns[0],
+                    sales_col,
+                    title=f"Top {categorical_columns[0]} values",
+                )
+            )
+        lines.append("**Column statistics**")
+        lines.extend(_numeric_summary_lines(df, numeric_columns) or ["- No numeric columns are available."])
+
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +1116,8 @@ def render_executive_summary(
     if st.button("Generate executive summary", type="primary"):
         with st.spinner("Gemini is writing your executive summary..."):
             try:
-                client, model_name = validate_and_configure_gemini(api_key)
+                client, model_name, validation_path = validate_and_configure_gemini_with_retries(api_key)
+                _add_ai_trace(f"Executive summary validation path used: {validation_path}")
                 context = build_data_context(df, analysis)
                 prompt = (
                     "Write a professional executive summary for senior leadership. "
@@ -823,8 +1125,18 @@ def render_executive_summary(
                     "(4) Top 5 business insights, (5) Recommended next steps. "
                     "Use clear headings and bullet points. Keep it under 500 words."
                 )
-                summary = ask_gemini(client, model_name, prompt, context)
+                summary, path = ask_gemini_with_retries(client, model_name, prompt, context)
+                _add_ai_trace(f"Executive summary path used: {path}")
                 st.session_state.executive_summary = summary
+            except GeminiTransientError as exc:
+                _add_ai_trace("Executive summary path used: Local pandas fallback")
+                _add_ai_trace(f"Gemini fallback reason: {exc}")
+                st.warning(LOCAL_FALLBACK_WARNING)
+                st.session_state.executive_summary = answer_with_local_pandas(
+                    df,
+                    analysis,
+                    "executive summary revenue summary missing values column statistics basic trends",
+                )
             except Exception as exc:
                 st.error(f"Could not generate summary: {exc}")
 
@@ -848,15 +1160,18 @@ def process_user_question(
     try:
         _reset_ai_trace(f"Question received: {user_input}")
         _add_ai_trace("Validating Gemini client and model")
-        client, model_name = validate_and_configure_gemini(api_key)
+        client, model_name, validation_path = validate_and_configure_gemini_with_retries(api_key)
         _add_ai_trace(f"Using model: {model_name}")
+        _add_ai_trace(f"Validation path used: {validation_path}")
 
         _add_ai_trace("Building dataframe context")
         context = build_data_context(df, analysis)
         _add_ai_trace(f"Context built: {len(context):,} characters")
 
         _add_ai_trace("Sending chat request to Gemini")
-        raw_reply = ask_gemini(client, model_name, user_input, context)
+        raw_reply, generation_path = ask_gemini_with_retries(client, model_name, user_input, context)
+        path = "Retry" if "Retry" in (validation_path, generation_path) else "Gemini"
+        _add_ai_trace(f"Path used: {path}")
         _add_ai_trace(f"Gemini response received: {len(raw_reply):,} characters")
 
         _add_ai_trace("Parsing optional chart block")
@@ -868,11 +1183,29 @@ def process_user_question(
         # IMPORTANT: Do NOT store the Plotly Figure object inside session_state.
         # Streamlit can rerun/serialize state in ways that cause silent failures.
         # Instead, store the chart specification and rebuild the figure when rendering.
-        assistant_message = {"role": "assistant", "content": display_text, "chart_spec": chart_spec}
+        assistant_message = {
+            "role": "assistant",
+            "content": display_text,
+            "chart_spec": chart_spec,
+            "path": path,
+        }
         st.session_state.chat_messages.append(assistant_message)
         new_messages.append(assistant_message)
         st.session_state.last_ai_error = None
         _add_ai_trace("Assistant response stored and ready to render")
+    except GeminiTransientError as exc:
+        st.session_state.last_ai_error = None
+        _add_ai_trace("Path used: Local pandas fallback")
+        _add_ai_trace(f"Gemini fallback reason: {exc}")
+        display_text = answer_with_local_pandas(df, analysis, user_input)
+        assistant_message = {
+            "role": "assistant",
+            "content": display_text,
+            "path": "Local pandas fallback",
+            "fallback_warning": LOCAL_FALLBACK_WARNING,
+        }
+        st.session_state.chat_messages.append(assistant_message)
+        new_messages.append(assistant_message)
     except Exception as exc:
         st.session_state.last_ai_error = traceback.format_exc()
         _add_ai_trace(f"Failed: {exc}")
@@ -893,6 +1226,8 @@ def process_user_question(
 def render_chat_message(msg: dict[str, Any], df: pd.DataFrame) -> None:
     """Render one chat message and any chart requested by the assistant."""
     with st.chat_message(msg["role"]):
+        if msg.get("fallback_warning"):
+            st.warning(msg["fallback_warning"])
         st.markdown(msg["content"])
         chart_spec = msg.get("chart_spec")
         if chart_spec:
