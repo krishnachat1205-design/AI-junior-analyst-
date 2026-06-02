@@ -130,7 +130,6 @@ def init_session_state() -> None:
         "analysis": None,              # Dict from analyze_dataset()
         "chat_messages": [],           # List of {"role": "user"|"assistant", "content": str}
         "executive_summary": None,     # Cached Gemini executive summary text
-        "gemini_model": None,          # Configured GenerativeModel instance
         "pending_question": None,      # Filled when user clicks a suggested question button
         "last_ai_error": None,         # Stores last Gemini error details for debugging
         "resolved_model_name": None,   # Actual working model name after validation/fallback
@@ -311,14 +310,18 @@ def generate_suggested_questions(analysis: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------------------
 # GEMINI API
 # ---------------------------------------------------------------------------
-DEFAULT_MODEL_CANDIDATES = [
-    # Newer families first (if available on the user's account/region)
+GEMINI_GENERATE_CONTENT_ACTION = "generateContent"
+
+# Prefer fast text-capable Gemini families, but never call a model unless the
+# current API key returned it from client.models.list().
+PREFERRED_GEMINI_MODEL_PATTERNS = (
+    "gemini-3-flash",
+    "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    # Safe fallbacks widely available in many setups
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
-]
+    "gemini-flash",
+    "gemini-pro",
+)
 
 
 def _extract_text_from_gemini_response(response: Any) -> str:
@@ -363,7 +366,62 @@ def _get_gemini_client(api_key: str) -> genai.Client:
     client = genai.Client(api_key=api_key)
     st.session_state["_gemini_client_key"] = api_key
     st.session_state["_gemini_client"] = client
+    st.session_state["resolved_model_name"] = None
+    st.session_state["_gemini_generate_models"] = None
     return client
+
+
+def _model_supports_generate_content(model: Any) -> bool:
+    """Return True when a listed model supports standard text generation."""
+    supported_actions = getattr(model, "supported_actions", None) or []
+    return GEMINI_GENERATE_CONTENT_ACTION in supported_actions
+
+
+def _rank_gemini_model_name(model_name: str) -> tuple[int, int, str]:
+    """
+    Rank discovered models without relying on a hardcoded candidate list.
+
+    Lower tuples sort first. Preview models stay usable, but stable flash/pro
+    text models are preferred when both are available.
+    """
+    normalized = model_name.lower()
+    pattern_rank = next(
+        (
+            index
+            for index, pattern in enumerate(PREFERRED_GEMINI_MODEL_PATTERNS)
+            if pattern in normalized
+        ),
+        len(PREFERRED_GEMINI_MODEL_PATTERNS),
+    )
+    preview_penalty = 1 if "preview" in normalized or "experimental" in normalized else 0
+    return pattern_rank, preview_penalty, normalized
+
+
+def discover_gemini_generate_models(client: genai.Client) -> list[str]:
+    """
+    List Gemini models available to this API key that support generateContent.
+
+    Google GenAI's current model endpoint returns resource names such as
+    `models/gemini-...`; using those returned names avoids 404s from stale,
+    unavailable, or region/account-specific hardcoded names.
+    """
+    cached_models = st.session_state.get("_gemini_generate_models")
+    if cached_models:
+        return cached_models
+
+    discovered: list[str] = []
+    for model in client.models.list():
+        model_name = getattr(model, "name", None)
+        if (
+            isinstance(model_name, str)
+            and "gemini" in model_name.lower()
+            and _model_supports_generate_content(model)
+        ):
+            discovered.append(model_name)
+
+    ordered = sorted(dict.fromkeys(discovered), key=_rank_gemini_model_name)
+    st.session_state["_gemini_generate_models"] = ordered
+    return ordered
 
 
 def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
@@ -371,8 +429,8 @@ def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
     Configure the Gemini client and return a working (client, model_name).
 
     Why this exists:
-    - Model availability differs by region/account.
-    - A typo or invalid model name fails at runtime.
+    - Model availability differs by region/account/API key.
+    - Hardcoded or deprecated model names can fail with 404 NOT_FOUND.
     - We want a clean, visible error when nothing works.
     """
     client = _get_gemini_client(api_key)
@@ -381,8 +439,23 @@ def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
     if st.session_state.get("resolved_model_name"):
         return client, st.session_state["resolved_model_name"]
 
+    try:
+        model_candidates = discover_gemini_generate_models(client)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not list Gemini models for this API key. Check that the key is "
+            "valid and has access to the Gemini API."
+        ) from exc
+
+    if not model_candidates:
+        raise RuntimeError(
+            "No Gemini models that support generateContent were returned for this API key."
+        )
+
     last_error: Exception | None = None
-    for model_name in DEFAULT_MODEL_CANDIDATES:
+    tried_models: list[str] = []
+    for model_name in model_candidates:
+        tried_models.append(model_name)
         try:
             # Tiny smoke test to confirm the model actually works with this key.
             resp = client.models.generate_content(
@@ -401,7 +474,7 @@ def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
     # If no model works, raise the last error with context.
     raise RuntimeError(
         "Could not find a working Gemini model for this API key. "
-        "Tried: " + ", ".join(DEFAULT_MODEL_CANDIDATES)
+        "Tried discovered generateContent models: " + ", ".join(tried_models)
     ) from last_error
 
 

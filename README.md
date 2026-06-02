@@ -199,7 +199,7 @@ Supported types: `bar`, `line`, `scatter`, `pie`, `histogram`, `box`.
 | Excel won't load | Run `pip install openpyxl` |
 | Chart not showing | Ask again with exact column names from the preview |
 | `st.secrets` error locally | Use sidebar or `.env` instead |
-| Model not found | In `app.py`, change `gemini-2.0-flash` to `gemini-1.5-flash` if needed |
+| Model not found | Update dependencies, then check that your API key can list Gemini `generateContent` models in Google AI Studio |
 
 ---
 
