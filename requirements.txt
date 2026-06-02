@@ -1,0 +1,15 @@
+# Core app framework
+streamlit>=1.32.0
+
+# Data handling
+pandas>=2.2.0
+openpyxl>=3.1.0          # Required for reading .xlsx Excel files
+
+# Interactive charts
+plotly>=5.20.0
+
+# Google Gen AI SDK (official, supported Gemini SDK)
+google-genai>=1.0.0
+
+# Optional: load API key from a .env file (see README)
+python-dotenv>=1.0.0
