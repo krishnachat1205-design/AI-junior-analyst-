@@ -132,6 +132,7 @@ def init_session_state() -> None:
         "executive_summary": None,     # Cached Gemini executive summary text
         "pending_question": None,      # Filled when user clicks a suggested question button
         "last_ai_error": None,         # Stores last Gemini error details for debugging
+        "last_ai_trace": [],           # Human-readable AI request progress for debugging
         "resolved_model_name": None,   # Actual working model name after validation/fallback
     }
     for key, value in defaults.items():
@@ -311,6 +312,8 @@ def generate_suggested_questions(analysis: dict[str, Any]) -> list[str]:
 # GEMINI API
 # ---------------------------------------------------------------------------
 GEMINI_GENERATE_CONTENT_ACTION = "generateContent"
+GEMINI_REQUEST_TIMEOUT_MS = 60_000
+GEMINI_MAX_OUTPUT_TOKENS = 1_200
 
 # Prefer fast text-capable Gemini families, but never call a model unless the
 # current API key returned it from client.models.list().
@@ -369,6 +372,27 @@ def _get_gemini_client(api_key: str) -> genai.Client:
     st.session_state["resolved_model_name"] = None
     st.session_state["_gemini_generate_models"] = None
     return client
+
+
+def _reset_ai_trace(label: str) -> None:
+    """Start a visible trace for the latest AI request."""
+    st.session_state["last_ai_trace"] = [label]
+
+
+def _add_ai_trace(message: str) -> None:
+    """Append a visible trace message for the latest AI request."""
+    trace = st.session_state.get("last_ai_trace", [])
+    trace.append(message)
+    st.session_state["last_ai_trace"] = trace
+
+
+def _gemini_generation_config() -> types.GenerateContentConfig:
+    """Shared Gemini request settings for summary and chat calls."""
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+        http_options=types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
+    )
 
 
 def _model_supports_generate_content(model: Any) -> bool:
@@ -461,7 +485,7 @@ def validate_and_configure_gemini(api_key: str) -> tuple[genai.Client, str]:
             resp = client.models.generate_content(
                 model=model_name,
                 contents="Reply with the single word: OK",
-                config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+                config=_gemini_generation_config(),
             )
             extracted = _extract_text_from_gemini_response(resp)
             if "OK" in extracted.upper():
@@ -552,7 +576,7 @@ USER QUESTION:
     response = client.models.generate_content(
         model=model_name,
         contents=prompt,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT),
+        config=_gemini_generation_config(),
     )
     extracted = _extract_text_from_gemini_response(response)
     if not extracted:
@@ -813,40 +837,87 @@ def process_user_question(
     df: pd.DataFrame,
     analysis: dict[str, Any],
     user_input: str,
-) -> None:
+) -> list[dict[str, Any]]:
     """
     Send one user message to Gemini, update chat history, and render chart if needed.
     Separated from render_chat() so suggested-question buttons can reuse the same logic.
     """
-    st.session_state.chat_messages.append({"role": "user", "content": user_input})
+    new_messages: list[dict[str, Any]] = [{"role": "user", "content": user_input}]
+    st.session_state.chat_messages.append(new_messages[0])
 
     try:
+        _reset_ai_trace(f"Question received: {user_input}")
+        _add_ai_trace("Validating Gemini client and model")
         client, model_name = validate_and_configure_gemini(api_key)
-        context = build_data_context(df, analysis)
-        raw_reply = ask_gemini(client, model_name, user_input, context)
+        _add_ai_trace(f"Using model: {model_name}")
 
+        _add_ai_trace("Building dataframe context")
+        context = build_data_context(df, analysis)
+        _add_ai_trace(f"Context built: {len(context):,} characters")
+
+        _add_ai_trace("Sending chat request to Gemini")
+        raw_reply = ask_gemini(client, model_name, user_input, context)
+        _add_ai_trace(f"Gemini response received: {len(raw_reply):,} characters")
+
+        _add_ai_trace("Parsing optional chart block")
         chart_spec = extract_chart_spec(raw_reply)
         display_text = strip_chart_block(raw_reply)
+        if not display_text and chart_spec:
+            display_text = "I prepared a chart for this question."
 
         # IMPORTANT: Do NOT store the Plotly Figure object inside session_state.
         # Streamlit can rerun/serialize state in ways that cause silent failures.
         # Instead, store the chart specification and rebuild the figure when rendering.
-        st.session_state.chat_messages.append(
-            {"role": "assistant", "content": display_text, "chart_spec": chart_spec}
-        )
+        assistant_message = {"role": "assistant", "content": display_text, "chart_spec": chart_spec}
+        st.session_state.chat_messages.append(assistant_message)
+        new_messages.append(assistant_message)
         st.session_state.last_ai_error = None
+        _add_ai_trace("Assistant response stored and ready to render")
     except Exception as exc:
         st.session_state.last_ai_error = traceback.format_exc()
-        st.session_state.chat_messages.append(
-            {
-                "role": "assistant",
-                "content": (
-                    "Sorry — I couldn't get a response from Gemini.\n\n"
-                    f"**Error:** `{exc}`\n\n"
-                    "Open the sidebar → **AI status** to see details."
-                ),
-            }
-        )
+        _add_ai_trace(f"Failed: {exc}")
+        assistant_message = {
+            "role": "assistant",
+            "content": (
+                "Sorry — I couldn't get a response from Gemini.\n\n"
+                f"**Error:** `{exc}`\n\n"
+                "Open the sidebar → **AI status** to see details."
+            ),
+        }
+        st.session_state.chat_messages.append(assistant_message)
+        new_messages.append(assistant_message)
+
+    return new_messages
+
+
+def render_chat_message(msg: dict[str, Any], df: pd.DataFrame) -> None:
+    """Render one chat message and any chart requested by the assistant."""
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+        chart_spec = msg.get("chart_spec")
+        if chart_spec:
+            fig = build_plotly_chart(df, chart_spec)
+            if fig is not None:
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info(
+                    "A chart was requested, but it couldn't be built from the current columns. "
+                    "Try asking again with exact column names."
+                )
+
+
+def render_latest_ai_debug() -> None:
+    """Show the latest Ask Data trace/error where the user can see it."""
+    if not st.session_state.get("last_ai_trace") and not st.session_state.get("last_ai_error"):
+        return
+
+    with st.expander("Latest AI request details", expanded=bool(st.session_state.get("last_ai_error"))):
+        if st.session_state.get("last_ai_trace"):
+            st.markdown("**Trace**")
+            st.code("\n".join(st.session_state["last_ai_trace"]))
+        if st.session_state.get("last_ai_error"):
+            st.markdown("**Error traceback**")
+            st.code(st.session_state["last_ai_error"])
 
 
 def render_chat(api_key: str, df: pd.DataFrame, analysis: dict[str, Any]) -> None:
@@ -856,18 +927,7 @@ def render_chat(api_key: str, df: pd.DataFrame, analysis: dict[str, Any]) -> Non
 
     # Show prior messages
     for msg in st.session_state.chat_messages:
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
-            chart_spec = msg.get("chart_spec")
-            if chart_spec:
-                fig = build_plotly_chart(df, chart_spec)
-                if fig is not None:
-                    st.plotly_chart(fig, use_container_width=True)
-                else:
-                    st.info(
-                        "A chart was requested, but it couldn't be built from the current columns. "
-                        "Try asking again with exact column names."
-                    )
+        render_chat_message(msg, df)
 
     # Helpful note: entering a key in the sidebar doesn't populate your OS environment.
     # The app uses the key you type here; the terminal won't see it.
@@ -877,20 +937,29 @@ def render_chat(api_key: str, df: pd.DataFrame, analysis: dict[str, Any]) -> Non
             "- If Gemini errors occur, open **Sidebar → AI status** to see the full traceback.\n"
             "- If you see an error like *empty response*, try rephrasing the question.\n"
         )
+        if st.session_state.get("last_ai_trace"):
+            st.markdown("**Last AI trace**")
+            st.code("\n".join(st.session_state["last_ai_trace"]))
 
     # Question from a suggested-question button (stored on previous rerun)
     pending = st.session_state.pop("pending_question", None)
     if pending:
         # Render immediately in this run so the user sees output without relying on rerun.
         with st.spinner("Analyzing..."):
-            process_user_question(api_key, df, analysis, pending)
+            new_messages = process_user_question(api_key, df, analysis, pending)
+        for msg in new_messages:
+            render_chat_message(msg, df)
+        render_latest_ai_debug()
         pending = None
 
     user_input = st.chat_input("Ask a question about your dataset...")
     if user_input:
         # Render immediately in this run so the user sees output without relying on rerun.
         with st.spinner("Analyzing..."):
-            process_user_question(api_key, df, analysis, user_input)
+            new_messages = process_user_question(api_key, df, analysis, user_input)
+        for msg in new_messages:
+            render_chat_message(msg, df)
+        render_latest_ai_debug()
 
 
 # ---------------------------------------------------------------------------
